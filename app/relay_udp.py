@@ -1,14 +1,17 @@
 """中继对外的 UDP NTP 服务。
 
-校时有效时按 NTP 协议回校正后的时间（stratum=3）；未同步或旧结果到期时
-回 LI=3 / stratum=16，设备据此拒绝采用该时间。校时进行中不中断服务，
-继续返回尚未到期的旧结果。
+始终用“同一只连续走动的服务钟”给回包打 recv/transmit 时间戳：首次校时成功
+时允许一次校准跳变，此后渐调期间钟面连续、补偿速率受上限约束，有效期到期后
+停止额外补偿、按原始速率继续走。
+
+每个回包都实时判定是否标同步：依据未到期，且当前补偿量对偏差区间内每个可能
+值都满足容差，才回 stratum=3 / LI=0；否则回 LI=3 / stratum=16，设备不得采用。
+校时进行中不中断服务。
 """
 from __future__ import annotations
 
 import socket
 import threading
-import time
 
 from .clocks import ReferenceClock, RelayClock
 from .engine import RoundEngine
@@ -47,9 +50,9 @@ class RelayUdpServer:
             except OSError:
                 pass
 
-    def corrected_now(self, lock) -> float:
-        """校正后的时间 = 中继原始钟面 + est（est 约定为参考−中继）。"""
-        return self._clock.now() + lock.estimate
+    def corrected_now(self) -> float:
+        """服务钟当前时间（原始钟面 + 连续补偿量）。"""
+        return self._engine.service_clock.now()
 
     def _serve(self) -> None:
         while not self._stop.is_set():
@@ -67,20 +70,21 @@ class RelayUdpServer:
                 continue
             if req.vn != VERSION or req.mode != 3:
                 continue
-            lock = self._engine.current_lock()
-            if lock is None:
-                # 未同步/已到期：LI=3（告警，未同步）+ stratum 16，时间戳仍填但不得被采用
-                now_raw = self._clock.now()
+            # 收到请求、发出应答两个时刻都读同一只连续钟
+            t2 = self.corrected_now()
+            check = self._engine.sync_check()
+            t3 = self.corrected_now()
+            if not check.synced:
+                # 依据未到期也不等于可以标同步：渐调未达标 / 已到期 / 从未校时
                 reply = build_server_packet(
-                    request=data, recv_ts=now_raw, transmit_ts=now_raw,
+                    request=data, recv_ts=t2, transmit_ts=t3,
                     stratum=16, ref_id=b"UNSY", ref_ts=0.0, li=3)
             else:
-                t2 = self.corrected_now(lock)
-                t3 = self.corrected_now(lock)
+                evidence = self._engine.current_lock()
                 reply = build_server_packet(
                     request=data, recv_ts=t2, transmit_ts=t3,
                     stratum=RELAY_STRATUM, ref_id=b"LOCK",
-                    ref_ts=lock.ref_ts)
+                    ref_ts=(evidence.ref_ts if evidence is not None else 0.0))
             try:
                 self._sock.sendto(reply, addr)
             except OSError:
@@ -98,6 +102,7 @@ class RelayUdpServer:
         finally:
             sock.close()
         pkt = parse_packet(data)
+        check = self._engine.sync_check()
         rtt = (t4 - t1) - (pkt.transmit - pkt.recv)
         return {
             "reachable": True,
@@ -107,6 +112,8 @@ class RelayUdpServer:
             "reference_id": pkt.ref_id.decode("ascii", errors="replace"),
             "rtt_ms": rtt * 1000.0,
             "relay_offset_ms": (pkt.transmit - self._reference.now()) * 1000.0,
+            "compensation_ms": check.compensation_s * 1000.0,
+            "worst_case_error_ms": check.worst_error_ms,
             "packet_summary": (
                 f"LI={pkt.li} VN={pkt.vn} Mode={pkt.mode} Stratum={pkt.stratum} "
                 f"RefID={pkt.ref_id!r} Origin={pkt.origin:.6f} Recv={pkt.recv:.6f} "

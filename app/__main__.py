@@ -39,6 +39,20 @@ def main() -> None:
         embedded=embedded,
         relay_host="0.0.0.0", relay_port=relay_port,
         relay_bias_ms=bias_ms)
+    # compose 模式可在启动前通过环境变量打开渐调
+    slew_rate = os.environ.get("RELAY_SLEW_MS_PER_S")
+    if slew_rate is not None:
+        app.state.service_clock.configure_slew(True, float(slew_rate))
+    # 可选：后台自动校时（演练进程长时间运行时保持依据新鲜）
+    auto_ttl = os.environ.get("RELAY_AUTO_SYNC_TTL_S")
+    if auto_ttl is not None:
+        import threading
+        ttl = float(auto_ttl)
+        threading.Thread(
+            target=app.state.engine.keep_running,
+            args=(list(app.state.registry.ids()), 4, min(5.0, ttl), 50.0, ttl,
+                  max(0.1, ttl / 2.0)),
+            name="auto-sync", daemon=True).start()
     uvicorn.run(app, host=host, port=port)
 
 

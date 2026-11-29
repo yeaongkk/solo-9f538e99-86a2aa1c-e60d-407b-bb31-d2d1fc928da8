@@ -1,11 +1,14 @@
 """校时引擎：对入选上游发真实 UDP NTP 探测，只采信同轮按时回包。
 
 规则实现：
-  * t1/t4 读中继原始钟，t2/t3 来自上游（共用参考钟）；
+  * 探测时 t1/t4 读中继原始钟，t2/t3 来自上游参考钟；
   * 单个探测包得到一个偏差闭区间，多包区间取交集；
-  * 交集整体落入 ±允许误差 即判定校时达标，锁定校正值，有效期自成功时刻起算；
-  * 校时失败、等待回包期间，UDP 服务继续使用未到期的旧锁定结果；
-  * 旧结果到期后对外答“未同步”（LI=3, stratum=16）。
+  * 交集整体落入 ±允许误差 即判定校时依据成立，成功时刻起算有效期；
+  * 新结果立即替换旧依据；校时失败沿用原来的走时和期限；
+  * 是否对外标“同步”不只看依据是否存在，而要实时检查
+    “当前补偿量对偏差区间内每个可能值都满足容差”，且依据未到期；
+  * 到期后停止额外补偿，钟面按原始速率继续走，对外答未同步
+    （LI=3, stratum=16）。
 """
 from __future__ import annotations
 
@@ -14,9 +17,9 @@ import threading
 import time
 from dataclasses import dataclass, field
 
-from .clocks import RelayClock
+from .clocks import RelayClock, RelayServiceClock
 from .ntp import (PACKET_SIZE, VERSION, build_client_packet,
-                  from_ntp, intersect, offset_interval, parse_packet)
+                  intersect, offset_interval, parse_packet)
 
 # 单个探测包等待回包的最大窗口（秒），同时还受整轮时限 deadline 约束
 PROBE_WINDOW_S = 1.0
@@ -55,7 +58,7 @@ class Sample:
 
 @dataclass
 class LockResult:
-    estimate: float                      # 采纳的偏差点估计（秒，中继 - 参考）
+    estimate: float                      # 采纳的偏差点估计（秒，参考钟 − 中继原始钟）
     range_low: float
     range_high: float
     tolerance_ms: float
@@ -71,6 +74,32 @@ class LockResult:
     def remaining_s(self, mono_now: float | None = None) -> float:
         mono_now = time.monotonic() if mono_now is None else mono_now
         return max(0.0, self.locked_mono + self.ttl_s - mono_now)
+
+    def worst_error_s(self, compensation_s: float) -> float:
+        """补偿量为 compensation 时，区间内每个可能偏差对应的最大残余误差。
+
+        服务的钟面 = 原始钟面 + compensation；真实偏差（参考 − 原始钟）落在
+        [range_low, range_high] 中任一点时，残余误差 = |偏差 − compensation|。
+        只有区间内每个可能值都落入容差才算同步，因此取区间两端的最坏值。
+        """
+        return max(abs(self.range_low - compensation_s),
+                   abs(self.range_high - compensation_s))
+
+    def within_tolerance(self, compensation_s: float) -> bool:
+        return self.worst_error_s(compensation_s) <= self.tolerance_ms / 1000.0
+
+
+@dataclass
+class SyncCheck:
+    """某个瞬间“能否对外标同步”的判定结果。"""
+
+    synced: bool
+    reason: str
+    compensation_s: float
+    worst_error_ms: float | None
+    tolerance_ms: float | None
+    expired: bool
+    slewing: bool
 
 
 @dataclass
@@ -92,8 +121,11 @@ class RoundEngine:
     def __init__(self, relay_clock: RelayClock,
                  registry,  # Mapping[str, UpstreamEntry]
                  reference=None,        # ReferenceClock，用于记录锁定瞬间的参考时间
-                 probe_window_s: float = PROBE_WINDOW_S):
+                 probe_window_s: float = PROBE_WINDOW_S,
+                 service_clock: RelayServiceClock | None = None):
         self._clock = relay_clock
+        # 对外服务钟：与探测用的原始钟共用同一时基，但额外叠加连续补偿量
+        self._service_clock = service_clock or RelayServiceClock(relay_clock)
         self._registry = registry
         self._reference = reference
         self._probe_window = probe_window_s
@@ -108,12 +140,42 @@ class RoundEngine:
     def active(self) -> bool:
         return self._active
 
+    @property
+    def service_clock(self) -> RelayServiceClock:
+        return self._service_clock
+
     def current_lock(self) -> LockResult | None:
+        """当前校时依据；到期后返回 None（不再作为依据）。"""
         with self._state_lock:
             lock = self._lock
         if lock is not None and lock.expired():
             return None
         return lock
+
+    def current_evidence(self) -> LockResult | None:
+        """保留到期的依据，供 /status 展示“已到期”。"""
+        with self._state_lock:
+            return self._lock
+
+    def sync_check(self, mono_now: float | None = None) -> SyncCheck:
+        """实时判定：依据未到期且当前补偿量对区间内每个可能值都达标才同步。"""
+        now = time.monotonic() if mono_now is None else mono_now
+        with self._state_lock:
+            lock = self._lock
+        comp = self._service_clock.compensation(now)
+        slewing = self._service_clock.current_rate_ms_per_s(now) != 0.0
+        if lock is None:
+            return SyncCheck(False, "unsynced", comp, None, None,
+                             expired=False, slewing=slewing)
+        if lock.expired(now):
+            return SyncCheck(False, "expired", comp, None, lock.tolerance_ms,
+                             expired=True, slewing=False)
+        worst = lock.worst_error_s(comp)
+        synced = worst <= lock.tolerance_ms / 1000.0
+        reason = "synced" if synced else "slewing"
+        return SyncCheck(synced, reason, comp, worst * 1000.0,
+                         lock.tolerance_ms, expired=False,
+                         slewing=slewing)
 
     def history(self) -> list[RoundOutcome]:
         with self._state_lock:
@@ -124,8 +186,22 @@ class RoundEngine:
             return self._history[-1] if self._history else None
 
     def clear_lock(self) -> None:
+        """回到冷启动：清依据，同时把服务钟复位为原始钟面。"""
         with self._state_lock:
             self._lock = None
+        self._service_clock.reset()
+
+    def keep_running(self, upstream_ids: list[str], max_probes: int,
+                     round_timeout_s: float, tolerance_ms: float,
+                     ttl_s: float, interval_s: float = 0.0) -> None:
+        """在后台反复执行校时轮次，供演练进程长时间运行。"""
+        while True:
+            try:
+                self.run_round(upstream_ids, max_probes, round_timeout_s,
+                               tolerance_ms, ttl_s)
+            except Exception:  # noqa: BLE001 - 后台守护，不能因单轮异常退出
+                pass
+            time.sleep(max(0.0, interval_s))
 
     # ---------- 校时轮次 ----------
     def run_round(self, upstream_ids: list[str], max_probes: int,
@@ -152,6 +228,7 @@ class RoundEngine:
         samples: list[Sample] = []
         intervals: list[tuple[float, float]] = []
         probes_sent = 0
+        # 有效期必须从“成功时刻”起算，而不是从本轮发起时刻起算
         lock: LockResult | None = None
         merged: tuple[float, float] | None = None
         reason = ""
@@ -183,6 +260,12 @@ class RoundEngine:
                             ttl_s=ttl_s,
                             ref_ts=(self._reference.now()
                                     if self._reference is not None else 0.0))
+                        # 新结果立即替换旧依据（有效期从此刻起算），
+                        # 再交给服务钟：首次成功直接校准，其后按渐调规则继续。
+                        with self._state_lock:
+                            self._lock = lock
+                        self._service_clock.apply_sync_result(
+                            estimate, ttl_s, lock.locked_mono)
                         reason = (f"偏差交集 [{merged[0]*1000:.3f}, "
                                   f"{merged[1]*1000:.3f}] ms，采纳中点补偿后残余误差 "
                                   f"±{half_width*1000:.3f} ms ≤ ±{tolerance_ms:.3f} ms")
@@ -205,7 +288,8 @@ class RoundEngine:
                 ttl_s=ttl_s,
                 lock=lock)
             with self._state_lock:
-                # 失败时保留尚未到期的旧结果；成功才替换
+                # 失败时沿用原来的走时和期限（不动依据、不动服务钟）；
+                # 成功时新结果已在上文立即交给服务钟，这里替换依据。
                 if lock is not None:
                     self._lock = lock
                 self._history.append(outcome)

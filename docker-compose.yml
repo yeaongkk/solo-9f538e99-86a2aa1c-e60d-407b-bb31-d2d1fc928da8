@@ -42,6 +42,8 @@ services:
       RELAY_MODE: relay
       RELAY_UDP_PORT: "11123"
       RELAY_BIAS_MS: "1250"
+      # 启动即开启渐调（200ms/s）；也可在 /docs 的 PUT /slew 里改
+      RELAY_SLEW_MS_PER_S: "200"
       CONTROL_PORT: "8000"
       NTP1_HOST: ntp1
       NTP1_PORT: "11001"

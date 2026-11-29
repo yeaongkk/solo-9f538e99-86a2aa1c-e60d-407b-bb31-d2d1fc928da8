@@ -6,6 +6,7 @@ COPY requirements.txt ./
 RUN pip install --no-cache-dir -r requirements.txt
 
 COPY app ./app
+COPY scripts ./scripts
 
 # 中继控制面（FastAPI /docs）
 EXPOSE 8000
@@ -15,5 +16,7 @@ EXPOSE 11123/udp
 EXPOSE 11001/udp 9001
 
 ENV PYTHONUNBUFFERED=1
+# 默认在容器内发 UDP 到上游容器，监听所有地址
+ENV CONTROL_BIND=0.0.0.0
 
 ENTRYPOINT ["python", "-m", "app"]

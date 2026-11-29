@@ -25,6 +25,25 @@ class UpstreamRuntimeConfig:
     return_delay_ms: float = 0.0
     loss_pct: float = 0.0
     offline: bool = False
+    clock_offset_ms: float = 0.0  # 本台上游自身的钟面偏差（参考钟 + 偏差）
+
+
+class UpstreamClockWithOffset:
+    """上游钟面 = 参考钟 + 本台偏差；偏差可在每轮校时前单独设置。"""
+
+    def __init__(self, base, offset_s: float = 0.0) -> None:
+        self._base = base
+        self._offset = float(offset_s)
+
+    def set_offset(self, offset_s: float) -> None:
+        self._offset = float(offset_s)
+
+    @property
+    def offset(self) -> float:
+        return self._offset
+
+    def now(self) -> float:
+        return self._base.now() + self._offset
 
 
 class SimulatedUpstream:
@@ -41,6 +60,7 @@ class SimulatedUpstream:
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         self._lock = threading.Lock()
+        self._offset_clock = UpstreamClockWithOffset(clock)
         self.received = 0
         self.dropped = 0
         self.answered = 0
@@ -50,7 +70,13 @@ class SimulatedUpstream:
             for key, value in kwargs.items():
                 if hasattr(self.config, key):
                     setattr(self.config, key, value)
+            if "clock_offset_ms" in kwargs:
+                self._offset_clock.set_offset(
+                    float(self.config.clock_offset_ms) / 1000.0)
             return UpstreamRuntimeConfig(**asdict(self.config))
+
+    def set_clock_offset_ms(self, offset_ms: float) -> None:
+        self.update_config(clock_offset_ms=float(offset_ms))
 
     def snapshot(self) -> dict:
         with self._lock:
@@ -111,11 +137,11 @@ class SimulatedUpstream:
         # 去程延迟：请求“此刻”才到达，接收时间戳按去程延迟后的参考钟打
         if cfg.forward_delay_ms:
             time.sleep(cfg.forward_delay_ms / 1000.0)
-        t2 = self.clock.now()
+        t2 = self._offset_clock.now()
         if cfg.server_processing_ms:
             time.sleep(cfg.server_processing_ms / 1000.0)
-        t3 = self.clock.now()
-        ref_ts = self.clock.now()
+        t3 = self._offset_clock.now()
+        ref_ts = self._offset_clock.now()
         reply = build_server_packet(
             request=data, recv_ts=t2, transmit_ts=t3,
             stratum=self.STRATUM, ref_id=self.upstream_id.encode("ascii")[:4],
